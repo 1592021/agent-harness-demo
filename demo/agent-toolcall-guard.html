@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Tool-Call Guard · 发射前拦截演示</title>
+<style>
+  :root{
+    --bg:#0f1319; --panel:#161c24; --line:#242c38; --ink:#e6edf5; --sub:#8b98a8;
+    --brand:#4da3ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149; --mono:ui-monospace,Consolas,"Courier New",monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;line-height:1.65}
+  .wrap{max-width:1120px;margin:0 auto;padding:26px 20px 60px}
+  header{border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:20px}
+  h1{font-size:20px;margin:0 0 6px;letter-spacing:.02em}
+  .sub{font-size:13px;color:var(--sub)}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  @media (max-width:860px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
+  .card h2{font-size:13px;margin:0 0 10px;color:var(--brand);letter-spacing:.08em;font-weight:600}
+  textarea{
+    width:100%;height:190px;background:#0c1015;color:#cfe3ff;border:1px solid var(--line);
+    border-radius:8px;padding:10px;font-family:var(--mono);font-size:12.5px;resize:vertical;line-height:1.6
+  }
+  .samples{display:flex;flex-wrap:wrap;gap:7px;margin:10px 0}
+  button.s{background:#1d2733;color:#b7c7d9;border:1px solid var(--line);border-radius:6px;
+    padding:5px 9px;font-size:12px;cursor:pointer}
+  button.s:hover{border-color:var(--brand);color:#dbe9f8}
+  .go{width:100%;margin-top:4px;padding:10px;border:0;border-radius:8px;background:var(--brand);
+    color:#04121f;font-weight:700;font-size:14px;cursor:pointer}
+  .go:hover{filter:brightness(1.08)}
+  .clear{width:100%;margin-top:8px;padding:8px;border:1px solid var(--line);border-radius:8px;
+    background:transparent;color:var(--sub);font-size:12.5px;cursor:pointer}
+  .clear:hover{border-color:var(--warn);color:#f0c674}
+  .kv{display:flex;gap:8px;font-size:13px;padding:6px 0;border-bottom:1px dashed #202834}
+  .kv:last-child{border-bottom:0}
+  .kv .k{color:var(--sub);min-width:92px}
+  .kv .v{font-family:var(--mono);font-size:12.5px;word-break:break-all}
+  .verdict{margin-top:12px;padding:10px 12px;border-radius:8px;font-size:13.5px;font-weight:600}
+  .v-pass{background:rgba(63,185,80,.12);border:1px solid rgba(63,185,80,.45);color:#7ee787}
+  .v-block{background:rgba(248,81,73,.12);border:1px solid rgba(248,81,73,.45);color:#ff9a92}
+  .log{margin-top:16px;background:#0c1015;border:1px solid var(--line);border-radius:10px;
+    padding:12px;font-family:var(--mono);font-size:12px;max-height:280px;overflow:auto}
+  .log .ln{padding:2px 0;color:#9fb0c3}
+  .log .ln b{color:var(--brand);font-weight:600}
+  .log .ln.ok{color:#7ee787}
+  .log .ln.bad{color:#ff9a92}
+  .log .ln.warn{color:#f0c674}
+  .chk{font-size:12.5px;font-family:var(--mono)}
+  .chk div{padding:3px 0;color:#9fb0c3}
+  .chk .y{color:#7ee787}
+  .chk .n{color:#ff9a92}
+  footer{margin-top:22px;font-size:12px;color:var(--sub);border-top:1px solid var(--line);padding-top:12px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Agent Tool-Call Guard</h1>
+    <div class="sub">三种输出形态（原生 tools / 行式 CALL / 裸 JSON）→ 统一解析 → 参数校验 → 去重与循环检测 → 决定「发射 / 拦截」</div>
+  </header>
+
+  <div class="grid">
+    <div class="card">
+      <h2>模型原始输出（可编辑）</h2>
+      <textarea id="raw"></textarea>
+      <div class="samples" id="samples"></div>
+      <button class="go" id="run">解析并校验</button>
+      <button class="clear" id="reset">清空状态（去重记录与调用计数）</button>
+    </div>
+
+    <div class="card">
+      <h2>仲裁结果</h2>
+      <div id="result"></div>
+    </div>
+  </div>
+
+  <div class="log" id="log"></div>
+
+  <footer>
+    本地纯前端演示，无网络请求。解析与校验逻辑取自个人项目里的协议层与校验层，为演示做了精简：<br>解析层兼容三种形态；校验层按「工具名 → 必填参数 → 参数类型 → 重复指纹 → 调用计数」顺序逐项判定，任一项不过即拦截并把原因回注模型。
+  </footer>
+</div>
+
+<script>
+// ---------------- 工具注册表 ----------------
+const TOOLS = {
+  search_text: { required: ["query"], props: { query: "string", path: "string" } },
+  read_file:   { required: ["path"],  props: { path: "string" } },
+  write_file:  { required: ["path","content"], props: { path: "string", content: "string" } },
+  send_msg:    { required: ["text"],  props: { text: "string" } }
+};
+// 模型常见的别名写法
+const ALIAS = { search: "search_text", grep: "search_text", read: "read_file", cat: "read_file", write: "write_file", msg: "send_msg" };
+
+// ---------------- 协议层：容错解析 ----------------
+function stripFence(t){
+  const m = String(t||"").match(/```(?:json|text|CALL)?\s*([\s\S]*?)\s*```/i);
+  return m ? m[1] : String(t||"");
+}
+function repairJson(t){
+  let s = String(t||"").trim();
+  s = s.replace(/\/\/[^\n]*/g, "");          // 行注释
+  s = s.replace(/\/\*[\s\S]*?\*\//g, "");     // 块注释
+  s = s.replace(/,\s*([}\]])/g, "$1");        // 尾逗号
+  return s;
+}
+function tryJson(t){
+  const a = (s)=>{ try{ return JSON.parse(s); }catch(e){ return undefined; } };
+  return a(String(t).trim()) ?? a(repairJson(t));
+}
+function parseNative(text){                       // <tools>{...}</tools>
+  const re = /<tools>\s*([\s\S]*?)\s*<\/tools>/gi;
+  let m, out = [];
+  while ((m = re.exec(String(text)))) {
+    const p = tryJson(m[1]);
+    if (!p) continue;
+    const items = Array.isArray(p) ? p : (p.tool_calls || [p]);
+    for (const it of items) {
+      const name = it.name || (it.function && it.function.name);
+      let args = it.arguments ?? it.parameters ?? (it.function && it.function.arguments);
+      if (typeof args === "string") args = tryJson(args) || {};
+      if (name) out.push({ name: String(name).trim(), arguments: args || {}, from: "native <tools>" });
+    }
+  }
+  return out;
+}
+function parseLineCall(text){                     // CALL x \n key: value
+  const lines = String(text).split(/\r?\n/).map(l => l.replace(/^\s*`{3,}\s*/, ""));
+  const start = lines.findIndex(l => /^\s*CALL\s+\S+/i.test(l));
+  if (start < 0) return [];
+  const name = lines[start].trim().replace(/^CALL\s+/i, "").trim();
+  const args = {};
+  let cur = "";
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim()) break;
+    const m = /^\s*([A-Za-z_][\w-]*)\s*[:=]\s*(.*)$/.exec(line);
+    const indented = /^\s{2,}\S/.test(line);
+    if (indented && cur && !m) { args[cur] += "\n" + line.replace(/^\s{2,}/, ""); continue; }
+    if (!m) break;
+    cur = m[1]; args[cur] = m[2].trim();
+  }
+  return name ? [{ name, arguments: args, from: "行式 CALL" }] : [];
+}
+function parseBareJson(text){                     // 正文里的裸 JSON
+  const s = String(text);
+  for (const re of [/\{[\s\S]*"name"[\s\S]*\}/g, /\[[\s\S]*"name"[\s\S]*\]/g]) {
+    const m = s.match(re);
+    if (!m) continue;
+    const p = tryJson(m[0]);
+    if (!p) continue;
+    const items = Array.isArray(p) ? p : [p];
+    const out = [];
+    for (const it of items) {
+      const name = it.name || (it.function && it.function.name);
+      let args = it.arguments ?? it.parameters ?? {};
+      if (typeof args === "string") args = tryJson(args) || {};
+      if (name) out.push({ name: String(name).trim(), arguments: args, from: "裸 JSON" });
+    }
+    if (out.length) return out;
+  }
+  return [];
+}
+function parseAny(text){
+  return parseNative(text).length ? parseNative(text)
+       : parseBareJson(text).length ? parseBareJson(text)
+       : parseLineCall(text);
+}
+
+// ---------------- 校验层 ----------------
+const state = { seen: new Set(), perTool: {}, LOG: [] };
+function log(kind, msg){ state.LOG.push({ kind, msg }); }
+
+function normalizeName(n){
+  const k = String(n || "").trim();
+  if (TOOLS[k]) return { name: k, note: "" };
+  const a = ALIAS[k.toLowerCase()];
+  if (a && TOOLS[a]) return { name: a, note: `工具名 ${k} 是别名，映射为 ${a}` };
+  return { name: k, note: "" };
+}
+function validate(call){
+  const checks = [];
+  const nm = normalizeName(call.name);
+  const aliasPrefix = nm.note ? nm.note + "；" : "";
+  checks.push({ ok: !!TOOLS[nm.name], text: `工具名解析：${call.name}${nm.note ? " → " + nm.name + "（别名映射）" : ""}` });
+  if (!TOOLS[nm.name]) return { ok: false, checks, reason: aliasPrefix + `未知工具 ${call.name}，不在注册表中` };
+
+  const spec = TOOLS[nm.name];
+  const args = call.arguments || {};
+  for (const r of spec.required) {
+    const has = Object.prototype.hasOwnProperty.call(args, r) && String(args[r]).length > 0;
+    checks.push({ ok: has, text: `必填参数 ${r}：${has ? "存在" : "缺失"}` });
+    if (!has) return { ok: false, checks, reason: aliasPrefix + `缺少必填参数 ${r}，回注模型补全后重试` };
+  }
+  for (const [k, v] of Object.entries(args)) {
+    const t = spec.props[k];
+    if (!t) continue;
+    const okType = typeof v === t;
+    checks.push({ ok: okType, text: `参数类型 ${k}：期望 ${t}，实际 ${typeof v}` });
+    if (!okType) return { ok: false, checks, reason: aliasPrefix + `参数 ${k} 类型不符，回注模型纠正` };
+  }
+  // 去重
+  const fp = nm.name + "|" + JSON.stringify(args);
+  if (state.seen.has(fp)) {
+    checks.push({ ok: false, text: "调用指纹：与已执行调用完全重复" });
+    return { ok: false, checks, reason: "重复调用（工具名与参数指纹相同），跳过并把原因回注模型" };
+  }
+  // 循环检测
+  state.perTool[nm.name] = (state.perTool[nm.name] || 0) + 1;
+  if (state.perTool[nm.name] > 3) {
+    checks.push({ ok: false, text: `同一工具调用次数：${state.perTool[nm.name]} 次（上限 3）` });
+    return { ok: false, checks, reason: aliasPrefix + `疑似调用成环，第 ${state.perTool[nm.name]} 次 ${nm.name} 被拦下` };
+  }
+  checks.push({ ok: true, text: `同一工具调用次数：${state.perTool[nm.name]} 次（上限 3）` });
+  state.seen.add(fp);
+  return { ok: true, checks, reason: "校验通过，允许发射" };
+}
+
+// ---------------- 渲染 ----------------
+const SAMPLES = [
+  { label: "① 围栏 + 尾逗号", text: "```json\n<tools>\n{\"name\":\"search_text\",\"arguments\":{\"query\":\"开机自启\",\"path\":\"dsh-plugins\",}}\n</tools>\n```" },
+  { label: "② 行式 CALL 缺参", text: "CALL search_text\nquery: 开机自启" },
+  { label: "③ 别名 + 类型错", text: "{\n  \"name\": \"grep\",\n  \"arguments\": {\n    \"query\": 12345,\n    \"path\": \"src\"\n  }\n}" },
+  { label: "④ 重复调用", text: "<tools>{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/app.js\"}}</tools>" },
+  { label: "⑤ 循环成环（连点三次）", text: "<tools>{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/loop.js\"}}</tools>" },
+  { label: "⑥ 正常发射", text: "```\n{\"name\":\"write_file\",\"arguments\":{\"path\":\"out/report.md\",\"content\":\"# 摘要\"}}\n```" }
+];
+
+const $ = id => document.getElementById(id);
+const rawEl = $("raw"), logEl = $("log"), resEl = $("result");
+
+function renderSamples(){
+  const box = $("samples");
+  SAMPLES.forEach((s, i) => {
+    const b = document.createElement("button");
+    b.className = "s"; b.textContent = s.label;
+    b.onclick = () => { rawEl.value = s.text; run(); };
+    box.appendChild(b);
+  });
+}
+function drawLog(){
+  logEl.innerHTML = state.LOG.map(l => `<div class="ln ${l.kind}">${l.msg}</div>`).join("");
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function run(){
+  const text = rawEl.value;
+  log("info", `<b>[协议层]</b> 收到 ${text.length} 字符，开始容错解析`);
+  const calls = parseAny(text);
+
+  if (!calls.length) {
+    log("bad", `<b>[协议层]</b> 未识别出任何工具调用，交回模型重新组织输出`);
+    resEl.innerHTML = `<div class="verdict v-block">拦截：无法解析出工具调用</div>
+      <div class="kv"><span class="k">形态</span><span class="v">未匹配到 &lt;tools&gt; / 行式 CALL / 裸 JSON</span></div>`;
+    drawLog(); return;
+  }
+
+  log("ok", `<b>[协议层]</b> 解析出 ${calls.length} 个调用，来源：${calls[0].from}`);
+
+  let html = "";
+  calls.forEach((c, i) => {
+    const v = validate(c);
+    log(v.ok ? "ok" : "bad", `<b>[校验层]</b> 调用 ${i + 1} ${c.name} → ${v.ok ? "通过" : "拦截"}：${v.reason}`);
+    html += `
+      <div class="kv"><span class="k">调用 ${i + 1}</span><span class="v">${c.name}(${JSON.stringify(c.arguments)})</span></div>
+      <div class="kv"><span class="k">输出形态</span><span class="v">${c.from}</span></div>
+      <div class="chk">${v.checks.map(x => `<div class="${x.ok ? "y" : "n"}">${x.ok ? "✓" : "✗"} ${x.text}</div>`).join("")}</div>
+      <div class="verdict ${v.ok ? "v-pass" : "v-block"}">${v.ok ? "已发射（模拟执行）" : "拦截在发射前"}</div>`;
+  });
+  resEl.innerHTML = html;
+  drawLog();
+}
+
+renderSamples();
+rawEl.value = SAMPLES[0].text;
+$("run").onclick = run;
+$("reset").onclick = () => {
+  state.seen.clear();
+  state.perTool = {};
+  state.LOG = [];
+  resEl.innerHTML = '<div class="kv"><span class="k">状态</span><span class="v">已清空去重记录与每工具计数，可以重演</span></div>';
+  log("warn", "<b>[状态]</b> 去重表与调用计数已重置");
+  drawLog();
+};
+run();
+</script>
+</body>
+</html>

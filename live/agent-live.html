@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>本地 Coder · 真实工具调用链路</title>
+<style>
+  :root{
+    --bg:#0f1319; --panel:#161c24; --line:#242c38; --ink:#e6edf5; --sub:#8b98a8;
+    --brand:#4da3ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149; --mono:ui-monospace,Consolas,"Courier New",monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;line-height:1.65}
+  .wrap{max-width:1160px;margin:0 auto;padding:24px 20px 56px}
+  header{border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:16px}
+  h1{font-size:20px;margin:0 0 6px}
+  .sub{font-size:13px;color:var(--sub)}
+  .bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:16px 0}
+  select,input,textarea{background:#0c1015;color:#cfe3ff;border:1px solid var(--line);border-radius:8px;
+    padding:9px 12px;font-size:13.5px;font-family:inherit}
+  textarea{width:100%;min-height:70px;resize:vertical;font-size:13px}
+  select{min-width:170px}
+  button{border:0;border-radius:8px;padding:9px 15px;font-size:13px;cursor:pointer;font-weight:600}
+  button.go{background:var(--brand);color:#04121f}
+  button.go:disabled{opacity:.5;cursor:default}
+  button.ghost{background:transparent;border:1px solid var(--line);color:var(--sub)}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  @media (max-width:900px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
+  .card h2{font-size:13px;margin:0 0 10px;color:var(--brand);letter-spacing:.06em;font-weight:600}
+  pre{margin:0;background:#0c1015;border:1px solid var(--line);border-radius:8px;padding:11px;
+    font-family:var(--mono);font-size:12.5px;white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto}
+  .kv{display:flex;gap:8px;font-size:13px;padding:5px 0;border-bottom:1px dashed #202834}
+  .kv:last-child{border-bottom:0}
+  .kv .k{color:var(--sub);min-width:80px}
+  .kv .v{font-family:var(--mono);font-size:12.5px;word-break:break-all}
+  .chk div{font-family:var(--mono);font-size:12.5px;padding:3px 0;color:#9fb0c3}
+  .chk .y{color:#7ee787}
+  .chk .n{color:#ff9a92}
+  .verdict{margin-top:10px;padding:9px 12px;border-radius:8px;font-size:13.5px;font-weight:600}
+  .v-pass{background:rgba(63,185,80,.12);border:1px solid rgba(63,185,80,.45);color:#7ee787}
+  .v-block{background:rgba(248,81,73,.12);border:1px solid rgba(248,81,73,.45);color:#ff9a92}
+  .log{margin-top:16px;background:#0c1015;border:1px solid var(--line);border-radius:10px;padding:12px;
+    font-family:var(--mono);font-size:12px;max-height:200px;overflow:auto}
+  .log .ln{padding:2px 0;color:#9fb0c3}
+  .log .ln b{color:var(--brand)}
+  .log .ln.ok{color:#7ee787}
+  .log .ln.bad{color:#ff9a92}
+  .log .ln.warn{color:#f0c674}
+  .hint{font-size:12.5px;color:var(--sub);margin:6px 0 0}
+  footer{margin-top:18px;font-size:12px;color:var(--sub);border-top:1px solid var(--line);padding-top:12px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>本地 Coder · 真实工具调用链路</h1>
+    <div class="sub">真连本地 Ollama：模型真输出 → 页面真解析 → 真校验 → 拦截或发射（执行动作为模拟，不碰文件）</div>
+  </header>
+
+  <div class="bar">
+    <select id="model"></select>
+    <button class="ghost" id="check">检测连接</button>
+    <span class="hint" id="conn">未检测</span>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
+    <h2>给模型的指令</h2>
+    <textarea id="task">在 src 目录里找所有 describe( 出现的位置</textarea>
+    <div class="bar" style="margin:10px 0 0">
+      <button class="go" id="run">让模型输出工具调用</button>
+      <button class="ghost" id="clr">清空（含去重状态）</button>
+    </div>
+    <p class="hint">模型有自由：它可能写成 &lt;tools&gt; 块、行式 CALL、裸 JSON，也可能写歪。写歪了才好看。</p>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>模型原始输出</h2>
+      <pre id="raw">等待调用…</pre>
+    </div>
+    <div class="card">
+      <h2>解析与校验</h2>
+      <div id="result" style="font-size:13px;color:var(--sub)">尚未运行</div>
+    </div>
+  </div>
+
+  <div class="log" id="log"></div>
+
+  <footer>
+    前端直连本机 Ollama（经本地反代避开跨域）。执行层是模拟的：只打印将要做的动作，不会真的读写你的文件。
+  </footer>
+</div>
+
+<script>
+const TOOLS = {
+  search_text: { required:["query"], props:{ query:"string", path:"string" } },
+  read_file:   { required:["path"],  props:{ path:"string" } },
+  write_file:  { required:["path","content"], props:{ path:"string", content:"string" } },
+  exec:        { required:["cmd"],   props:{ cmd:"string" } }
+};
+const ALIAS = { search:"search_text", grep:"search_text", read:"read_file", cat:"read_file", write:"write_file" };
+
+const SYS = `你是本地代码助手，可以调用工具。
+可用工具：
+- search_text(query, path?)：在目录里搜索文本
+- read_file(path)：读取文件全文
+- write_file(path, content)：写入文件（覆盖）
+- exec(cmd)：执行命令
+
+需要调用工具时，只输出一次调用，格式任选其一：
+1) <tools>{"name":"工具名","arguments":{...}}</tools>
+2) 第一行 CALL 工具名，之后每行 参数名: 值
+3) 直接输出 {"name":"工具名","arguments":{...}}
+
+只输出调用本身，不要解释。`;
+
+const $ = id => document.getElementById(id);
+const logEl = $("log");
+function log(kind, msg){
+  const d = document.createElement("div");
+  d.className = "ln " + kind; d.innerHTML = msg;
+  logEl.appendChild(d); logEl.scrollTop = logEl.scrollHeight;
+}
+
+// ---------- 解析（与项目协议层同思路） ----------
+function repairJson(t){
+  let s = String(t||"").trim();
+  s = s.replace(/\/\/[^\n]*/g,"").replace(/\/\*[\s\S]*?\*\//g,"");
+  s = s.replace(/,\s*([}\]])/g,"$1");
+  return s;
+}
+function tryJson(t){
+  const a = s => { try { return JSON.parse(s); } catch(e){ return undefined; } };
+  return a(String(t).trim()) ?? a(repairJson(t));
+}
+function parseAny(text){
+  const out = [];
+  const raw = String(text||"");
+  // 1) <tools> 块
+  const re = /<tools>\s*([\s\S]*?)\s*<\/tools>/gi;
+  let m;
+  while ((m = re.exec(raw))){
+    const p = tryJson(m[1]); if (!p) continue;
+    const items = Array.isArray(p) ? p : [p];
+    for (const it of items){
+      const name = it.name || (it.function && it.function.name);
+      let args = it.arguments ?? it.parameters ?? (it.function && it.function.arguments);
+      if (typeof args === "string") args = tryJson(args) || {};
+      if (name) out.push({ name:String(name).trim(), args:args||{}, from:"<tools> 块" });
+    }
+  }
+  if (out.length) return out;
+  // 2) 行式 CALL
+  const lines = raw.split(/\r?\n/).map(l => l.replace(/^\s*`{3,}\s*/,""));
+  const start = lines.findIndex(l => /^\s*CALL\s+\S+/i.test(l));
+  if (start >= 0){
+    let name = ""; const args = {}; let cur = "";
+    // 变体 A：参数与工具名同一行、逗号分隔（实测 coder-coach 就这么写）
+    const head = /^\s*CALL\s+([\w.-]+)\s*(.*)$/i.exec(lines[start]);
+    if (head){
+      name = head[1].trim();
+      const rest = (head[2] || "").replace(/^[,\s]+/, "");
+      if (rest && /[:=]/.test(rest)){
+        const parts = []; let buf = "", q = false;
+        for (const ch of rest){                       // 引号内的逗号不切
+          if (ch === '"') q = !q;
+          if (ch === "," && !q){ parts.push(buf); buf = ""; } else buf += ch;
+        }
+        if (buf.trim()) parts.push(buf);
+        for (const seg of parts){
+          const pm = /^\s*([A-Za-z_][\w-]*)\s*[:=]\s*([\s\S]*)$/.exec(seg);
+          if (!pm) continue;
+          let v = pm[2].trim();
+          if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+          args[pm[1]] = v;
+        }
+        if (Object.keys(args).length) return [{ name, args, from:"行式 CALL（单行逗号分隔）" }];
+      }
+    }
+    // 变体 B：一行一个参数
+    for (let i = start+1; i < lines.length; i++){
+      const line = lines[i]; if (!line.trim()) break;
+      const pm = /^\s*([A-Za-z_][\w-]*)\s*[:=]\s*(.*)$/.exec(line);
+      const ind = /^\s{2,}\S/.test(line);
+      if (ind && cur && !pm){ args[cur] += "\n" + line.replace(/^\s{2,}/,""); continue; }
+      if (!pm) break; cur = pm[1]; args[cur] = pm[2].trim();
+    }
+    if (name) return [{ name, args, from:"行式 CALL" }];
+  }
+  // 3) 裸 JSON
+  const mm = raw.match(/\{[\s\S]*"name"[\s\S]*\}/);
+  if (mm){
+    const p = tryJson(mm[0]); if (p){
+      const items = Array.isArray(p) ? p : [p];
+      for (const it of items){
+        const name = it.name || (it.function && it.function.name);
+        let args = it.arguments ?? {};
+        if (typeof args === "string") args = tryJson(args) || {};
+        if (name) out.push({ name:String(name).trim(), args, from:"裸 JSON" });
+      }
+    }
+  }
+  return out;
+}
+
+// ---------- 校验 ----------
+const seen = new Set(); const perTool = {};
+function validate(call){
+  const checks = []; const raw = call.name;
+  let name = raw;
+  let aliasNote = "";
+  if (!TOOLS[raw] && ALIAS[raw.toLowerCase()]){ name = ALIAS[raw.toLowerCase()]; aliasNote = `别名 ${raw} → ${name}；`; }
+  checks.push({ ok: !!TOOLS[name], text:`工具名：${raw}${aliasNote ? "（" + aliasNote.replace("；","") + "）" : ""}` });
+  if (!TOOLS[name]) return { ok:false, checks, reason:`${aliasNote}未知工具 ${raw}，不在注册表` };
+  const spec = TOOLS[name];
+  for (const r of spec.required){
+    const has = Object.prototype.hasOwnProperty.call(call.args, r) && String(call.args[r]).length > 0;
+    checks.push({ ok:has, text:`必填参数 ${r}：${has ? "存在" : "缺失"}` });
+    if (!has) return { ok:false, checks, reason:`${aliasNote}缺少必填参数 ${r}，回注模型补全` };
+  }
+  for (const [k,v] of Object.entries(call.args)){
+    const t = spec.props[k]; if (!t) continue;
+    const ok = typeof v === t;
+    checks.push({ ok, text:`参数 ${k}：期望 ${t}，实际 ${typeof v}` });
+    if (!ok) return { ok:false, checks, reason:`${aliasNote}参数 ${k} 类型不符，回注模型纠正` };
+  }
+  const fp = name + "|" + JSON.stringify(call.args);
+  if (seen.has(fp)) return { ok:false, checks:[...checks,{ok:false,text:"调用指纹：与已发射调用重复"}], reason:"重复调用，跳过" };
+  perTool[name] = (perTool[name]||0)+1;
+  if (perTool[name] > 3) return { ok:false, checks:[...checks,{ok:false,text:`${name} 调用次数 ${perTool[name]}（上限 3）`}], reason:"疑似调用成环" };
+  checks.push({ ok:true, text:`${name} 调用次数 ${perTool[name]}（上限 3）` });
+  seen.add(fp);
+  return { ok:true, checks, reason:"校验通过，允许发射", name };
+}
+
+// ---------- 连接 ----------
+async function loadModels(){
+  try {
+    const r = await fetch("/ollama/api/tags");
+    const j = await r.json();
+    const sel = $("model");
+    sel.innerHTML = (j.models||[]).map(m => `<option value="${m.name}">${m.name}</option>`).join("");
+    const prefer = (j.models||[]).find(m => /coder/i.test(m.name)) || (j.models||[])[0];
+    if (prefer) sel.value = prefer.name;
+    $("conn").textContent = `已连接，${(j.models||[]).length} 个模型`;
+    $("conn").style.color = "#7ee787";
+    log("ok", `<b>[连接]</b> Ollama 在线，可用模型 ${(j.models||[]).length} 个`);
+  } catch(e){
+    $("conn").textContent = "连不上（先运行 live_agent_server.py）";
+    $("conn").style.color = "#ff9a92";
+    log("bad", `<b>[连接]</b> 失败：${e.message}`);
+  }
+}
+
+// ---------- 运行 ----------
+async function run(){
+  const model = $("model").value;
+  const task = $("task").value.trim();
+  if (!model || !task) return;
+  $("run").disabled = true;
+  $("raw").textContent = "调用中…";
+  $("result").innerHTML = "解析中…";
+  log("info", `<b>[请求]</b> ${model} · ${task}`);
+
+  const t0 = performance.now();
+  try {
+    const resp = await fetch("/ollama/api/chat", {
+      method:"POST",
+      headers:{ "Content-Type":"application/json" },
+      body: JSON.stringify({
+        model,
+        stream:false,
+        options:{ temperature:0.2, num_ctx:8192 },
+        messages:[ { role:"system", content:SYS }, { role:"user", content:task } ]
+      })
+    });
+    if (!resp.ok){ throw new Error(`HTTP ${resp.status} ${await resp.text()}`); }
+    const data = await resp.json();
+    const ms = Math.round(performance.now() - t0);
+    const text = (data.message && data.message.content) || "";
+    const evalCount = data.eval_count || 0;
+
+    $("raw").textContent = text || "(空输出)";
+    log("ok", `<b>[响应]</b> ${ms} ms · 输出 ${evalCount} tokens`);
+
+    const calls = parseAny(text);
+    if (!calls.length){
+      $("result").innerHTML = '<div class="verdict v-block">未识别出工具调用：交回模型重写</div>';
+      log("bad", `<b>[协议层]</b> 三种格式都没匹配上`);
+      return;
+    }
+    log("ok", `<b>[协议层]</b> 解析出 ${calls.length} 个调用，来源：${calls[0].from}`);
+
+    let html = "";
+    calls.forEach((c, i) => {
+      const v = validate(c);
+      log(v.ok ? "ok" : "bad", `<b>[校验层]</b> 调用 ${i+1} ${c.name} → ${v.ok ? "通过" : "拦截"}：${v.reason}`);
+      html += `<div class="kv"><span class="k">调用 ${i+1}</span><span class="v">${c.name}(${JSON.stringify(c.args)})</span></div>
+        <div class="kv"><span class="k">输出形态</span><span class="v">${c.from}</span></div>
+        <div class="chk">${v.checks.map(x => `<div class="${x.ok?"y":"n"}">${x.ok?"✓":"✗"} ${x.text}</div>`).join("")}</div>
+        <div class="verdict ${v.ok?"v-pass":"v-block"}">${v.ok ? "已发射（执行动作模拟，不碰文件）" : "拦截在发射前"}</div>`;
+    });
+    $("result").innerHTML = html;
+  } catch(e){
+    $("raw").textContent = "请求失败：" + e.message;
+    log("bad", `<b>[错误]</b> ${e.message}`);
+  } finally {
+    $("run").disabled = false;
+  }
+}
+
+$("check").onclick = loadModels;
+$("run").onclick = run;
+$("clr").onclick = () => {
+  $("raw").textContent = "等待调用…";
+  $("result").innerHTML = "尚未运行";
+  logEl.innerHTML = "";
+  seen.clear();
+  Object.keys(perTool).forEach(k => delete perTool[k]);
+  log("warn", "<b>[状态]</b> 去重表与每工具计数已重置，可以重演同一任务");
+};
+loadModels();
+</script>
+</body>
+</html>

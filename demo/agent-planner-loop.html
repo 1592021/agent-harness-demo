@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Planner Loop · 优化前后对比</title>
+<style>
+  :root{
+    --bg:#0f1319; --panel:#161c24; --line:#242c38; --ink:#e6edf5; --sub:#8b98a8;
+    --brand:#4da3ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149; --mono:ui-monospace,Consolas,"Courier New",monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;line-height:1.65}
+  .wrap{max-width:1160px;margin:0 auto;padding:26px 20px 60px}
+  header{border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:16px}
+  h1{font-size:20px;margin:0 0 6px}
+  .sub{font-size:13px;color:var(--sub)}
+  .bar{display:flex;gap:10px;flex-wrap:wrap;margin:16px 0;align-items:center}
+  input.task{flex:1 1 340px;background:#0c1015;color:#cfe3ff;border:1px solid var(--line);
+    border-radius:8px;padding:9px 12px;font-size:13.5px}
+  button{border:0;border-radius:8px;padding:9px 14px;font-size:13px;cursor:pointer;font-weight:600}
+  button.go{background:var(--brand);color:#04121f}
+  button.go:hover{filter:brightness(1.08)}
+  button.ghost{background:transparent;border:1px solid var(--line);color:var(--sub)}
+  button.ghost:hover{border-color:var(--brand);color:#dbe9f8}
+  .mode{display:flex;gap:8px}
+  .mode button.on{background:#1d2733;border:1px solid var(--brand);color:#dbe9f8}
+  .grid{display:grid;grid-template-columns:1.35fr 1fr;gap:16px}
+  @media (max-width:900px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
+  .card h2{font-size:13px;margin:0 0 12px;color:var(--brand);letter-spacing:.06em;font-weight:600}
+  .step{border-left:2px solid var(--line);padding:6px 0 6px 14px;margin:0 0 8px;position:relative}
+  .step::before{content:"";position:absolute;left:-5px;top:14px;width:8px;height:8px;border-radius:50%;background:var(--line)}
+  .step.plan::before{background:var(--brand)}
+  .step.ok::before{background:var(--ok)}
+  .step.verify::before{background:var(--brand);box-shadow:0 0 0 3px rgba(77,163,255,.18)}
+  .step.bad::before{background:var(--bad)}
+  .step.replan::before{background:var(--warn)}
+  .step .t{font-size:13.5px;font-weight:600}
+  .step .m{font-family:var(--mono);font-size:12px;color:var(--sub);margin-top:2px;word-break:break-all}
+  .step.idle{opacity:.32}
+  .stats{display:flex;gap:10px;flex-wrap:wrap}
+  .stat{flex:1 1 84px;background:#0c1015;border:1px solid var(--line);border-radius:8px;padding:8px 10px;text-align:center}
+  .stat b{display:block;font-size:18px;color:var(--brand)}
+  .stat span{font-size:11.5px;color:var(--sub)}
+  .rules{margin-top:14px;font-size:12.5px;color:var(--sub);line-height:1.95}
+  .rules b{color:#9fb0c3}
+  .log{margin-top:16px;background:#0c1015;border:1px solid var(--line);border-radius:10px;padding:12px;
+    font-family:var(--mono);font-size:12px;max-height:220px;overflow:auto}
+  .log .ln{padding:2px 0;color:#9fb0c3}
+  .log .ln b{color:var(--brand)}
+  .log .ln.ok{color:#7ee787}
+  .log .ln.bad{color:#ff9a92}
+  .log .ln.warn{color:#f0c674}
+  footer{margin-top:20px;font-size:12px;color:var(--sub);border-top:1px solid var(--line);padding-top:12px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Agent Planner Loop</h1>
+    <div class="sub">任务分解 → 逐步执行 → 失败分类 → 前置补步 / 重排 → 汇总　·　带「优化前后」对比</div>
+  </header>
+
+  <div class="bar">
+    <input class="task" id="task" value="把 src 目录下的测试补全并跑通">
+    <div class="mode">
+      <button class="ghost on" id="m0">现状</button>
+      <button class="ghost" id="m1">优化后</button>
+    </div>
+    <button class="go" id="start">开始执行</button>
+    <button class="ghost" id="reset">重置</button>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>执行时间线</h2>
+      <div id="timeline"></div>
+    </div>
+
+    <div class="card">
+      <h2>运行状态</h2>
+      <div class="stats">
+        <div class="stat"><b id="s-phase">待启动</b><span>当前阶段</span></div>
+        <div class="stat"><b id="s-step">0</b><span>已执行步数</span></div>
+        <div class="stat"><b id="s-replan">0</b><span>重排次数</span></div>
+        <div class="stat"><b id="s-fail">0</b><span>拦截次数</span></div>
+        <div class="stat"><b id="s-result">—</b><span>任务结果</span></div>
+      </div>
+      <div class="rules" id="rules"></div>
+    </div>
+  </div>
+
+  <div class="log" id="log"></div>
+
+  <footer>
+    模拟时间线，不联网、不调用真实模型，用来讲设计。规划层是 Agent 的大脑，工具校验与验收是地基，两者合起来才是完整运行时。
+  </footer>
+</div>
+
+<script>
+// ---------------- 现状：失败靠事后重排 ----------------
+const BEFORE = [
+  { phase:"plan",  t:"① 规划：拆成 4 步", m:"plan → [定位测试, 读关键文件, 写新用例, 跑测试]" },
+  { phase:"exec",  t:"② search_text 定位现有测试", m:'search_text(query="describe(", path="src") → 命中 3 个文件' },
+  { phase:"exec",  t:"③ read_file 读 test_agent.js", m:'read_file(path="src/test_agent.js") → 62 行' },
+  { phase:"bad",   t:"④ write_file 写新用例 —— 失败", m:'write_file(path="src/test_agent.js") → 缺 content，发射前拦截' },
+  { phase:"replan",t:"⑤ 重新规划：先取回目标文件再写", m:"replan → [read_file, 基于内容重写, 跑测试]" },
+  { phase:"exec",  t:"⑥ read_file 取回全文", m:'read_file(path="src/test_agent.js") → 完整内容' },
+  { phase:"exec",  t:"⑦ write_file 带完整 content 重写", m:'write_file(path, content=原内容+新用例) → 成功' },
+  { phase:"exec",  t:"⑧ exec 跑测试", m:'exec(cmd="npm test") → 4 个用例通过' },
+  { phase:"plan",  t:"⑨ 汇总（未验收）", m:"6 步 + 1 次重排，1 次拦截；写入结果仅凭模型声称，未做文件校验" }
+];
+
+// ---------------- 优化后：失败分类 + 前置补步，写操作强制 read-modify-write ----------------
+const AFTER = [
+  { phase:"plan",  t:"① 规划：拆成 4 步，并标注副作用", m:"plan → 每步标 read/write，写操作自动展开为 read-modify-write" },
+  { phase:"exec",  t:"② search_text 定位现有测试", m:'search_text(query="describe(", path="src") → 命中 3 个文件' },
+  { phase:"exec",  t:"③ read_file 读 test_agent.js", m:'read_file(path="src/test_agent.js") → 62 行' },
+  { phase:"replan",t:"④ 前置检查：目标文件已存在，写操作补一步读全文", m:"precheck → 覆盖已有文件必须先拿到完整基线，插入 read_file" },
+  { phase:"exec",  t:"⑤ read_file 取回完整基线", m:'read_file(path="src/test_agent.js") → 全文与行号' },
+  { phase:"exec",  t:"⑥ write_file 写入（content 由基线拼装）", m:'write_file(path, content=基线+新用例) → 通过校验并写入' },
+  { phase:"exec",  t:"⑦ exec 跑测试验证", m:'exec(cmd="npm test") → 6 个用例通过' },
+  { phase:"verify",t:"⑧ 验收：文件哈希比对", m:"写前快照 vs 写后快照 → 哈希已变，且测试 6 个用例通过，任务达成" },
+  { phase:"plan",  t:"⑨ 汇总", m:"5 步执行 + 1 次前置补步 + 1 次验收，任务成功" }
+];
+
+const RULES = {
+  before: `<b>现状规则</b><br>· 单步失败后回到规划层重排；<br>· 重排超过 2 次则放弃，并说明卡在哪一步；<br>· 写入操作不检查前置条件。`,
+  after: `<b>优化后规则</b><br>· 失败先分类：参数类→回注补全；前置条件类→插入补齐步；环境类→才重排；<br>· 写操作强制 read-modify-write：覆盖已有文件必须先读到完整基线；<br>· 重排仍保留，但作为兜底而非首选。`
+};
+
+const $ = id => document.getElementById(id);
+const tl = $("timeline"), logEl = $("log");
+let timer = null, running = false, mode = "m0", seq = BEFORE;
+
+function build(){
+  tl.innerHTML = seq.map((s,i) =>
+    `<div class="step idle" id="st${i}"><div class="t">${s.t}</div><div class="m">${s.m}</div></div>`).join("");
+  logEl.innerHTML = "";
+  $("rules").innerHTML = mode === "m0" ? RULES.before : RULES.after;
+  setStat("待启动", 0, 0, 0);
+}
+function setStat(p,a,b,c){ $("s-phase").textContent=p; $("s-step").textContent=a; $("s-replan").textContent=b; $("s-fail").textContent=c; if(a===0){$("s-result").textContent="—";} }
+function log(kind,msg){ const d=document.createElement("div"); d.className="ln "+kind; d.innerHTML=msg; logEl.appendChild(d); logEl.scrollTop=logEl.scrollHeight; }
+
+function start(){
+  if (running) return;
+  build(); running = true;
+  let step=0, replan=0, fail=0, i=0;
+  log("info", `<b>[任务]</b> ${$("task").value || "未命名任务"}`);
+  log("info", `<b>[模式]</b> ${mode === "m0" ? "现状（事后重排）" : "优化后（前置补步 + 失败分类）"}`);
+
+  const tick = () => {
+    if (i >= seq.length) {
+      running = false;
+      setStat("已完成", step, replan, fail);
+      if ($("s-result").textContent === "—") $("s-result").textContent = "未验收";
+      log("info", `<b>[结束]</b> ${step} 步，重排 ${replan} 次，拦截 ${fail} 次，任务结果：${$("s-result").textContent}`);
+      return;
+    }
+    const s = seq[i], el = document.getElementById("st"+i);
+    el.classList.remove("idle");
+    el.classList.add(s.phase === "bad" ? "bad" : (s.phase === "replan" ? "replan" : (s.phase === "plan" ? "plan" : (s.phase === "verify" ? "verify" : "ok"))));
+
+    if (s.phase === "exec" || s.phase === "bad" || s.phase === "verify") step += 1;
+    if (s.phase === "replan") { replan += 1; log("warn", `<b>[规划层]</b> ${mode==="m0"?"检测到失败，触发重排":"前置检查介入，插入补齐步"}（第 ${replan} 次）`); }
+    if (s.phase === "bad") { fail += 1; log("bad", `<b>[执行层]</b> 失败：${s.m}`); }
+    else if (s.phase === "exec") log("ok", `<b>[执行层]</b> ${s.m}`);
+    if (s.phase === "verify") log("ok", `<b>[验收层]</b> ${s.m}`);
+    if (s.phase === "verify") $("s-result").textContent = "通过";
+    if (s.phase === "plan") log("info", `<b>[规划层]</b> ${s.t}`);
+
+    setStat(s.phase==="plan"?"规划":(s.phase==="replan"?"补步/重排":"执行"), step, replan, fail);
+    i += 1;
+    timer = setTimeout(tick, 850);
+  };
+  tick();
+}
+
+$("m0").onclick = () => { seq = BEFORE; mode = "m0"; $("m0").classList.add("on"); $("m1").classList.remove("on"); clearTimeout(timer); running=false; build(); };
+$("m1").onclick = () => { seq = AFTER;  mode = "m1"; $("m1").classList.add("on"); $("m0").classList.remove("on"); clearTimeout(timer); running=false; build(); };
+$("start").onclick = start;
+$("reset").onclick = () => { clearTimeout(timer); running=false; build(); };
+build();
+</script>
+</body>
+</html>
